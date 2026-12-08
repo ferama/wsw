@@ -22,7 +22,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_System_Services",
 ] }
 windows-sys = { version = "0.61", features = [
