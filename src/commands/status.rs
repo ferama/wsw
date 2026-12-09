@@ -189,6 +189,9 @@ fn add_configuration(table: &mut Table, name: &str) {
         logs_text.push_str(", stderr in a separate file");
     }
     table.add_row(row!["Logs", logs_text]);
+    if let Some(name) = &logs.name {
+        table.add_row(row!["Log Name", name]);
+    }
     table.add_row(row![
         "Log Dir",
         log_dir(logs.dir.as_deref()).display().to_string()
