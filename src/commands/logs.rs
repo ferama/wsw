@@ -4,9 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::pkg::logs::{
-    self, SERVICE_LOG_PREFIX, get_err_log_filename_prefix, get_log_filename_prefix,
-};
+use crate::pkg::logs::{self, SERVICE_LOG_PREFIX};
 use crate::pkg::registry;
 
 /// Prints a log line: with `full` as it is, otherwise only the output of the
@@ -24,15 +22,18 @@ fn print_line(line: &str, full: bool, stderr: bool) {
 
 pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
     // The log directory may be configured (--log-dir)
-    let configured_dir = registry::read_config(name)
-        .ok()
-        .flatten()
-        .and_then(|config| config.log_dir);
+    let config = registry::read_config(name).ok().flatten();
+    // The name of the files may be configured (--log-name)
+    let configured_name = config
+        .as_ref()
+        .and_then(|config| config.log_name.clone())
+        .filter(|log_name| !log_name.is_empty());
+    let configured_dir = config.and_then(|config| config.log_dir);
     let log_dir = logs::log_dir(configured_dir.as_deref());
-    let prefix = if stderr {
-        get_err_log_filename_prefix(name)
+    let log_name = if stderr {
+        logs::err_log_name(name, configured_name.as_deref())
     } else {
-        get_log_filename_prefix(name)
+        logs::log_name(name, configured_name.as_deref())
     };
     let res = fs::read_dir(log_dir.clone());
     match res {
@@ -45,7 +46,7 @@ pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
                         && path
                             .file_name()
                             .and_then(|f| f.to_str())
-                            .map(|f| f.starts_with(prefix.as_str()))
+                            .map(|f| log_name.matches(f))
                             .unwrap_or(false)
                 })
                 .collect();

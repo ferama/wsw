@@ -133,6 +133,7 @@ replace the whole list, and an empty value (`--depends-on ""`) clears it.
 | `--post-stop <cmdline>` | Command run after the process stopped |
 | `--hook-timeout <secs>` | Timeout of the hooks (default 30) |
 | `--log-dir <path>` | Log directory (default `%ProgramData%\wsw\logs`) |
+| `--log-name <name>` | Name of the log files (default `{name}.log`, see below) |
 | `--log-rotation`, `-l` | `daily` (default), `hourly`, `minutely`, `never` |
 | `--log-max-size <MB>` | Also rotate a log file when it grows over this size |
 | `--max-log-files`, `-m` | Log files to keep (default 30) |
@@ -206,6 +207,25 @@ That failure triggers the SCM recovery actions configured with
 ```powershell
 wsw.exe install --name myapp --exe C:\MyApp\app.exe --restart never --scm-failure-actions restart:10,restart:60,none
 ```
+
+### 📄 Log file names
+
+By default the log files are named after the service, and the rotation period
+(and the index of the files rotated by size) is appended:
+`myapp.log.2026-01-31`, `myapp.log.2026-01-31.1`.
+
+`--log-name` changes the name. `{name}` is the service name and `{date}` is
+where the period goes, which lets the files keep their extension:
+
+| `--log-name` | Files |
+|---|---|
+| `{name}.log` (default) | `myapp.log.2026-01-31`, `myapp.log.2026-01-31.1` |
+| `{name}-{date}.log` | `myapp-2026-01-31.log`, `myapp-2026-01-31.1.log` |
+| `wsw-{date}.log` | `wsw-2026-01-31.log` (`wsw.log` with `--log-rotation never`) |
+
+With `--log-split` the stderr files get `.err` before the extension
+(`myapp-2026-01-31.err.log`). Services sharing a log directory need different
+names. With `--log-name` the files are rotated in local time.
 
 ### 📝 Configuration file
 

@@ -234,6 +234,13 @@ pub struct ServiceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<String>,
 
+    /// Name of the log files [default: {name}.log]. '{name}' is the service
+    /// name. The rotation period is appended to it, or put where '{date}'
+    /// is: 'wsw-{date}.log' gives wsw-2026-01-31.log
+    #[arg(long, value_name = "NAME")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_name: Option<String>,
+
     /// Also rotate a log file when it grows over this size, in megabytes.
     /// --max-log-files still applies
     #[arg(long, value_name = "MB")]
@@ -241,7 +248,8 @@ pub struct ServiceConfig {
     pub log_max_size: Option<u64>,
 
     /// Write the stderr of the wrapped process to a separate log file
-    /// (<name>.err.log), shown by 'wsw logs --stderr'
+    /// (<name>.err.log, or .err before the extension of --log-name), shown
+    /// by 'wsw logs --stderr'
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_split: Option<bool>,
@@ -336,6 +344,7 @@ impl ServiceConfig {
             log_rotation,
             max_log_files,
             log_dir,
+            log_name,
             log_max_size,
             log_split,
             start_type,
@@ -437,6 +446,11 @@ impl ServiceConfig {
             env::parse_assignment(entry)?;
         }
 
+        let log_name = self.log_name.clone().filter(|name| !name.is_empty());
+        if let Some(name) = &log_name {
+            validate_log_name(name)?;
+        }
+
         Ok(RunConfig {
             name: self.service_name(),
             command,
@@ -460,6 +474,7 @@ impl ServiceConfig {
                 rotation: self.log_rotation.unwrap_or(LogRotation::Daily),
                 max_files: self.max_log_files.unwrap_or(30),
                 dir: self.log_dir.clone().filter(|dir| !dir.is_empty()),
+                name: log_name,
                 max_size: self
                     .log_max_size
                     .filter(|mb| *mb > 0)
@@ -562,6 +577,26 @@ pub struct ScmSettings {
     pub log_dir: Option<String>,
 }
 
+/// Checks a custom name of the log files (--log-name).
+fn validate_log_name(name: &str) -> Result<(), String> {
+    let plain = name
+        .replace("{name}", "")
+        .replacen(crate::pkg::rolling::DATE, "", 1);
+    if plain.is_empty() && !name.contains("{name}") {
+        return Err("--log-name needs more than '{date}'".to_string());
+    }
+    if let Some(c) = plain
+        .chars()
+        .find(|c| c.is_control() || r#"\/:*?"<>|{}"#.contains(*c))
+    {
+        return Err(format!(
+            "--log-name is a file name: '{}' is not allowed ('{{name}}' and one '{{date}}' are)",
+            c
+        ));
+    }
+    Ok(())
+}
+
 /// How the wrapped process is launched.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandSpec {
@@ -588,6 +623,9 @@ pub struct LogConfig {
     pub rotation: LogRotation,
     pub max_files: usize,
     pub dir: Option<String>,
+    /// Custom name of the log files (see `rolling::LogName`), None for the
+    /// default one
+    pub name: Option<String>,
     /// Bytes
     pub max_size: Option<u64>,
     pub split: bool,
@@ -600,6 +638,7 @@ impl Default for LogConfig {
             rotation: LogRotation::Daily,
             max_files: 30,
             dir: None,
+            name: None,
             max_size: None,
             split: false,
         }
@@ -1094,5 +1133,37 @@ max-log-files = 8
     #[test]
     fn toml_rejects_unknown_keys() {
         assert!(ServiceConfig::from_toml("cmd = 'a'\nunknown = 1").is_err());
+    }
+
+    #[test]
+    fn log_name_option() {
+        // By default the name of the log files is not changed
+        let run = parse_run(&["--exe", "a.exe"]).resolve().unwrap();
+        assert_eq!(run.logs.name, None);
+
+        let run = parse_run(&["--exe", "a.exe", "--log-name", "{name}-{date}.log"])
+            .resolve()
+            .unwrap();
+        assert_eq!(run.logs.name.as_deref(), Some("{name}-{date}.log"));
+
+        // An empty value goes back to the default name
+        let cleared =
+            parse_run(&["--exe", "a.exe", "--log-name", "wsw.log"]).merge(ServiceConfig {
+                log_name: Some(String::new()),
+                ..Default::default()
+            });
+        assert_eq!(cleared.resolve().unwrap().logs.name, None);
+
+        // It is a file name, with one period at most
+        for name in [
+            r"logs\a.log",
+            "a{x}.log",
+            "{date}",
+            "a-{date}-{date}.log",
+            "a*.log",
+        ] {
+            let config = parse_run(&["--exe", "a.exe", "--log-name", name]);
+            assert!(config.resolve().is_err(), "{name}");
+        }
     }
 }
