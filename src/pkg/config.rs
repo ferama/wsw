@@ -76,6 +76,8 @@ const DEFAULT_HOOK_TIMEOUT: u64 = 30;
 const DEFAULT_SCM_FAILURE_RESET: u64 = 24 * 60 * 60;
 /// Seconds added to the stop timeout for the preshutdown timeout
 const PRESHUTDOWN_MARGIN: u64 = 15;
+/// Seconds given to the external logger to exit once its input is closed
+pub const LOGGER_STOP_TIMEOUT: u64 = 5;
 
 /// Every option of a wsw service.
 ///
@@ -246,6 +248,14 @@ pub struct ServiceConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_split: Option<bool>,
 
+    /// Command line of an external logger: a program started by wsw that
+    /// receives the output (stdout and stderr) of the wrapped process on
+    /// its standard input, instead of the log files of wsw. It is started
+    /// directly, not through 'cmd.exe /C'
+    #[arg(long, value_name = "CMDLINE")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logger: Option<String>,
+
     /// Service that must be running before this one starts, repeatable
     #[arg(long, value_name = "SERVICE")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +348,7 @@ impl ServiceConfig {
             log_dir,
             log_max_size,
             log_split,
+            logger,
             start_type,
             depends_on,
             scm_failure_actions,
@@ -437,6 +448,16 @@ impl ServiceConfig {
             env::parse_assignment(entry)?;
         }
 
+        let logger = non_blank(&self.logger);
+        if logger.is_some() {
+            if self.disable_logs.unwrap_or(false) {
+                return Err("--logger and --disable-logs cannot be used together".to_string());
+            }
+            if self.log_split.unwrap_or(false) {
+                return Err("--logger and --log-split cannot be used together".to_string());
+            }
+        }
+
         Ok(RunConfig {
             name: self.service_name(),
             command,
@@ -465,6 +486,7 @@ impl ServiceConfig {
                     .filter(|mb| *mb > 0)
                     .map(|mb| mb * 1024 * 1024),
                 split: self.log_split.unwrap_or(false),
+                logger,
             },
         })
     }
@@ -507,6 +529,9 @@ impl ServiceConfig {
         let mut stop_timeout = self.stop_timeout.unwrap_or(DEFAULT_STOP_TIMEOUT);
         if non_blank(&self.post_stop).is_some() {
             stop_timeout += self.hook_timeout.unwrap_or(DEFAULT_HOOK_TIMEOUT);
+        }
+        if non_blank(&self.logger).is_some() {
+            stop_timeout += LOGGER_STOP_TIMEOUT;
         }
         let preshutdown_timeout = Duration::from_secs(stop_timeout + PRESHUTDOWN_MARGIN);
 
@@ -591,6 +616,8 @@ pub struct LogConfig {
     /// Bytes
     pub max_size: Option<u64>,
     pub split: bool,
+    /// Command line of the external logger, None for the in-process one
+    pub logger: Option<String>,
 }
 
 impl Default for LogConfig {
@@ -602,6 +629,7 @@ impl Default for LogConfig {
             dir: None,
             max_size: None,
             split: false,
+            logger: None,
         }
     }
 }
@@ -1094,5 +1122,46 @@ max-log-files = 8
     #[test]
     fn toml_rejects_unknown_keys() {
         assert!(ServiceConfig::from_toml("cmd = 'a'\nunknown = 1").is_err());
+    }
+
+    #[test]
+    fn logger_option() {
+        // The in-process logger is the default
+        let run = parse_run(&["--exe", "a.exe"]).resolve().unwrap();
+        assert_eq!(run.logs.logger, None);
+
+        let config = parse_run(&[
+            "--exe",
+            "a.exe",
+            "--logger",
+            r#""C:\Program Files\app\logger.exe" -d C:\logs"#,
+        ]);
+        let run = config.resolve().unwrap();
+        assert_eq!(
+            run.logs.logger.as_deref(),
+            Some(r#""C:\Program Files\app\logger.exe" -d C:\logs"#)
+        );
+        // Persisted in the registry, and read back
+        let toml = config.runtime().to_toml().unwrap();
+        assert_eq!(ServiceConfig::from_toml(&toml).unwrap(), config.runtime());
+        // The logger gets the time to exit during a system shutdown
+        let plain = parse_run(&["--exe", "a.exe"]).scm().unwrap();
+        assert_eq!(
+            config.scm().unwrap().preshutdown_timeout,
+            plain.preshutdown_timeout + Duration::from_secs(LOGGER_STOP_TIMEOUT)
+        );
+
+        // An empty value goes back to the in-process logger
+        let cleared = config.clone().merge(ServiceConfig {
+            logger: Some(String::new()),
+            ..Default::default()
+        });
+        assert_eq!(cleared.resolve().unwrap().logs.logger, None);
+
+        // The output cannot be both discarded, or split, and sent to a logger
+        for flag in ["--disable-logs", "--log-split"] {
+            let config = parse_run(&["--exe", "a.exe", "--logger", "l.exe", flag]);
+            assert!(config.resolve().is_err(), "{flag}");
+        }
     }
 }

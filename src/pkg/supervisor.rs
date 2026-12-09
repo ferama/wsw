@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
@@ -5,7 +6,8 @@ use tracing::{error, info, warn};
 use crate::pkg::config::RunConfig;
 use crate::pkg::console;
 use crate::pkg::env;
-use crate::pkg::runner::{ChildProcess, run_command, spawn_shell_command};
+use crate::pkg::logger::{ExternalLogger, LOGGER_STOP_TIMEOUT};
+use crate::pkg::runner::{self, ChildProcess, run_command, spawn_shell_command};
 use crate::pkg::stop_signal::StopSignal;
 
 /// Extra time given to the SCM on top of the stop timeout, to tear down
@@ -72,7 +74,25 @@ pub fn supervise(
         return Outcome::Exited(exit_code.filter(|code| *code != 0).or(Some(1)));
     }
 
-    let outcome = supervise_process(config, &env, stop, status, foreground);
+    // The external logger runs for the whole life of the service, across
+    // the restarts of the wrapped process
+    let logger = match &config.logs.logger {
+        Some(cmdline) => match ExternalLogger::start(cmdline, runner::working_dir(config), &env) {
+            Ok(logger) => Some(logger),
+            Err(e) => {
+                error!("Failed to start the logger '{}': {}", cmdline, e);
+                return Outcome::Exited(Some(1));
+            }
+        },
+        None => None,
+    };
+
+    let outcome = supervise_process(config, &env, stop, status, foreground, logger.as_ref());
+
+    if let Some(logger) = logger {
+        status.stopping(LOGGER_STOP_TIMEOUT + STOP_MARGIN);
+        logger.shutdown();
+    }
 
     if let Some(post_stop) = &config.post_stop
         && run_hook("post-stop", post_stop, config, &env, status, true).is_err()
@@ -150,6 +170,7 @@ fn supervise_process(
     stop: &StopSignal,
     status: &mut dyn StatusSink,
     foreground: bool,
+    logger: Option<&Arc<ExternalLogger>>,
 ) -> Outcome {
     let mut backoff = config.restart.backoff();
     let mut first_start = true;
@@ -158,7 +179,7 @@ fn supervise_process(
             return Outcome::Stopped;
         }
         let started_at = Instant::now();
-        let process = run_command(config, env);
+        let process = run_command(config, env, logger);
 
         // Only report Running once the child had its chance to start. A start
         // failure is not fatal: the loop keeps retrying.

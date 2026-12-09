@@ -166,6 +166,43 @@ impl LineBuffer {
     }
 }
 
+/// Groups a byte stream in whole lines without decoding it, for the external
+/// logger (`--logger`): two streams forwarded to the same pipe are then
+/// mixed line by line, never in the middle of a line.
+#[derive(Default)]
+pub struct RawLineBuffer {
+    buf: Vec<u8>,
+}
+
+impl RawLineBuffer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds a chunk of the stream, returning the whole lines buffered so
+    /// far, terminators included. A line longer than [`MAX_LINE_BYTES`] is
+    /// returned in pieces.
+    pub fn push(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        self.buf.extend_from_slice(data);
+        let end = match self.buf.iter().rposition(|&b| b == b'\n') {
+            Some(last_newline) => last_newline + 1,
+            None if self.buf.len() > MAX_LINE_BYTES => self.buf.len(),
+            None => return None,
+        };
+        Some(self.buf.drain(..end).collect())
+    }
+
+    /// Returns the last, unterminated line, if any, with a terminator added.
+    pub fn finish(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let mut line = std::mem::take(&mut self.buf);
+        line.push(b'\n');
+        Some(line)
+    }
+}
+
 /// Output stream of the wrapped process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputStream {
@@ -305,5 +342,34 @@ mod tests {
     fn short_first_chunks_are_not_lost() {
         assert_eq!(feed(&[b"a", b"\n"]), vec!["a"]);
         assert_eq!(feed(&[b"a"]), vec!["a"]);
+    }
+
+    #[test]
+    fn raw_lines_are_forwarded_whole_and_unchanged() {
+        let mut buffer = RawLineBuffer::new();
+        assert_eq!(buffer.push(b"hel"), None);
+        // Bytes are not decoded: CRLF and invalid UTF-8 pass through
+        assert_eq!(
+            buffer.push(b"lo\r\ncaf\xE9\nhalf"),
+            Some(b"hello\r\ncaf\xE9\n".to_vec())
+        );
+        assert_eq!(buffer.push(b" line\n"), Some(b"half line\n".to_vec()));
+        assert_eq!(buffer.finish(), None);
+    }
+
+    #[test]
+    fn raw_trailing_line_gets_a_terminator() {
+        let mut buffer = RawLineBuffer::new();
+        assert_eq!(buffer.push(b"no newline"), None);
+        assert_eq!(buffer.finish(), Some(b"no newline\n".to_vec()));
+        assert_eq!(buffer.finish(), None);
+    }
+
+    #[test]
+    fn raw_overlong_lines_are_not_buffered_forever() {
+        let mut buffer = RawLineBuffer::new();
+        assert_eq!(buffer.push(&vec![b'x'; MAX_LINE_BYTES]), None);
+        assert_eq!(buffer.push(b"y").map(|b| b.len()), Some(MAX_LINE_BYTES + 1));
+        assert_eq!(buffer.push(b"tail\n"), Some(b"tail\n".to_vec()));
     }
 }

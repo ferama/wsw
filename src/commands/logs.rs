@@ -24,10 +24,22 @@ fn print_line(line: &str, full: bool, stderr: bool) {
 
 pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
     // The log directory may be configured (--log-dir)
-    let configured_dir = registry::read_config(name)
-        .ok()
-        .flatten()
-        .and_then(|config| config.log_dir);
+    let config = registry::read_config(name).ok().flatten();
+    // With an external logger the files of wsw only hold its own messages
+    let external_logger = config
+        .as_ref()
+        .and_then(|config| config.logger.as_deref())
+        .is_some_and(|logger| !logger.trim().is_empty());
+    let full = if external_logger && !full && !stderr {
+        eprintln!(
+            "The output of the wrapped process goes to the external logger (--logger): \
+             showing the messages of wsw only"
+        );
+        true
+    } else {
+        full
+    };
+    let configured_dir = config.and_then(|config| config.log_dir);
     let log_dir = logs::log_dir(configured_dir.as_deref());
     let prefix = if stderr {
         get_err_log_filename_prefix(name)
