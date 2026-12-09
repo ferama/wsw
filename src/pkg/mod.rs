@@ -5,6 +5,8 @@ pub mod config;
 pub mod console;
 pub mod env;
 pub mod log_writer;
+#[cfg(windows)]
+pub mod logger;
 pub mod logs;
 #[cfg(windows)]
 pub mod registry;

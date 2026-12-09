@@ -177,8 +177,16 @@ fn add_configuration(table: &mut Table, name: &str) {
     }
 
     let logs = &run.logs;
+    if let Some(logger) = &logs.logger {
+        table.add_row(row!["Logger", logger]);
+    }
     let mut logs_text = if logs.disabled {
         "output not captured".to_string()
+    } else if logs.logger.is_some() {
+        format!(
+            "wsw messages only, rotation {}, keep {} files",
+            logs.rotation, logs.max_files
+        )
     } else {
         format!("rotation {}, keep {} files", logs.rotation, logs.max_files)
     };
