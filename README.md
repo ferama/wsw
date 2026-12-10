@@ -234,12 +234,17 @@ wsw.exe install --name myapp --exe C:\MyApp\app.exe --logger '"C:\MyApp\logger.e
   and stopped after the `--post-stop` hook.
 - It runs for the whole life of the service, across the restarts of the
   wrapped process. If it exits it is restarted (at most once per second)
-  without touching the wrapped process; the lines written meanwhile are lost
-  and counted in the log of wsw.
-- As with any pipe, a logger that stops reading its input ends up blocking
-  the wrapped process when it writes its output.
+  without touching the wrapped process; the lines that cannot be given to it
+  meanwhile are lost and counted in the log of wsw.
+- The output waits in memory (up to 8 MiB) for the logger to read it, so a
+  logger that is slow for a while (a busy disk, an upload to a remote
+  storage...) does not slow the wrapped process down. Nothing is thrown away
+  while the logger runs: if it stops reading and the queue fills up, the
+  wrapped process ends up waiting when it writes its output, as with any
+  pipe.
 - On stop, after the wrapped process exited and the `--post-stop` hook ran,
-  its standard input is closed: it has 5 seconds to write what is left and exit before being killed.
+  what is still queued is written and its standard input is closed: it has
+  5 seconds to write what is left and exit before being killed.
 - The log files of wsw are still written, with the messages of wsw itself
   (starts, exit codes, restarts...) and whatever the logger prints. `wsw logs`
   shows those only.
