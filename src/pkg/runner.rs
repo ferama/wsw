@@ -267,12 +267,14 @@ pub fn run_command(
 }
 
 /// Runs an auxiliary shell command line (stop command, hooks) with the
-/// working directory and environment of the wrapped process, logging its
-/// output.
+/// working directory and environment of the wrapped process. Its output
+/// goes where the output of the wrapped process goes: to the external
+/// logger if there is one, to the log of wsw otherwise.
 pub fn spawn_shell_command(
     cmdline: &str,
     config: &RunConfig,
     env: &[(String, String)],
+    logger: Option<&Arc<ExternalLogger>>,
 ) -> io::Result<ChildProcess> {
     let shell = CommandSpec::Shell(cmdline.to_string());
     let cmd_working_dir = find_working_dir(&config.command, config.working_dir.clone());
@@ -280,7 +282,11 @@ pub fn spawn_shell_command(
     command
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cmd_working_dir);
-    spawn_in_job(command, Stdio::null(), Output::Log, 0)
+    let output = match logger {
+        Some(logger) => Output::Logger(Arc::clone(logger)),
+        None => Output::Log,
+    };
+    spawn_in_job(command, Stdio::null(), output, 0)
 }
 
 /// Spawns a process in a new Job Object, forwarding its output as asked.

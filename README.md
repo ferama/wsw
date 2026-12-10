@@ -185,7 +185,8 @@ shutdown, wsw:
    progressing;
 3. kills whatever is left of the process tree (the whole tree runs in a Job
    Object);
-4. runs the `--post-stop` hook.
+4. runs the `--post-stop` hook;
+5. with `--logger`, closes the input of the logger and waits for it to exit.
 
 The preshutdown timeout of the service is set so that this also completes
 during a machine shutdown.
@@ -227,14 +228,18 @@ wsw.exe install --name myapp --exe C:\MyApp\app.exe --logger '"C:\MyApp\logger.e
   Object of its own. It receives stdout and stderr of the wrapped process on
   its standard input, unchanged (no decoding, no prefix), one whole line at a
   time.
+- The output of the `--pre-start` and `--post-stop` hooks and of
+  `--stop-cmd` goes to the logger too: everything the service runs is logged
+  in one place. For that the logger is started before the `--pre-start` hook
+  and stopped after the `--post-stop` hook.
 - It runs for the whole life of the service, across the restarts of the
   wrapped process. If it exits it is restarted (at most once per second)
   without touching the wrapped process; the lines written meanwhile are lost
   and counted in the log of wsw.
 - As with any pipe, a logger that stops reading its input ends up blocking
   the wrapped process when it writes its output.
-- On stop, after the wrapped process exited, its standard input is closed: it
-  has 5 seconds to write what is left and exit before being killed.
+- On stop, after the wrapped process exited and the `--post-stop` hook ran,
+  its standard input is closed: it has 5 seconds to write what is left and exit before being killed.
 - The log files of wsw are still written, with the messages of wsw itself
   (starts, exit codes, restarts...) and whatever the logger prints. `wsw logs`
   shows those only.
