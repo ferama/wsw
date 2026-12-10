@@ -25,10 +25,15 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::pkg::config::{CommandSpec, RunConfig};
 use crate::pkg::log_writer::{LogWriter, OutputStream};
+use crate::pkg::logger::ExternalLogger;
+use std::sync::Arc;
 
 /// Owned Job Object handle. Closing it kills every process assigned to it
 /// because the job is created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
 pub struct Job(HANDLE);
+
+// Safety: a kernel handle can be used and closed from any thread.
+unsafe impl Send for Job {}
 
 impl Drop for Job {
     fn drop(&mut self) {
@@ -223,7 +228,27 @@ fn build_command(command: &CommandSpec) -> Command {
     }
 }
 
-pub fn run_command(config: &RunConfig, env: &[(String, String)]) -> io::Result<ChildProcess> {
+/// Where the output of a spawned process goes.
+pub enum Output {
+    /// Nowhere
+    Discard,
+    /// The log of wsw (the in-process logger)
+    Log,
+    /// The external logger (`--logger`)
+    Logger(Arc<ExternalLogger>),
+}
+
+/// Working directory of the wrapped process, also used by the hooks and by
+/// the external logger.
+pub fn working_dir(config: &RunConfig) -> PathBuf {
+    find_working_dir(&config.command, config.working_dir.clone())
+}
+
+pub fn run_command(
+    config: &RunConfig,
+    env: &[(String, String)],
+    logger: Option<&Arc<ExternalLogger>>,
+) -> io::Result<ChildProcess> {
     // detect the more appropriate working directory for the command line
     let cmd_working_dir = find_working_dir(&config.command, config.working_dir.clone());
     info!("Command: {}", config.command);
@@ -233,16 +258,23 @@ pub fn run_command(config: &RunConfig, env: &[(String, String)]) -> io::Result<C
     command
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cmd_working_dir);
-    spawn_in_job(command, !config.logs.disabled)
+    let output = match logger {
+        Some(logger) => Output::Logger(Arc::clone(logger)),
+        None if config.logs.disabled => Output::Discard,
+        None => Output::Log,
+    };
+    spawn_in_job(command, Stdio::null(), output, 0)
 }
 
 /// Runs an auxiliary shell command line (stop command, hooks) with the
-/// working directory and environment of the wrapped process, logging its
-/// output.
+/// working directory and environment of the wrapped process. Its output
+/// goes where the output of the wrapped process goes: to the external
+/// logger if there is one, to the log of wsw otherwise.
 pub fn spawn_shell_command(
     cmdline: &str,
     config: &RunConfig,
     env: &[(String, String)],
+    logger: Option<&Arc<ExternalLogger>>,
 ) -> io::Result<ChildProcess> {
     let shell = CommandSpec::Shell(cmdline.to_string());
     let cmd_working_dir = find_working_dir(&config.command, config.working_dir.clone());
@@ -250,12 +282,20 @@ pub fn spawn_shell_command(
     command
         .envs(env.iter().map(|(k, v)| (k, v)))
         .current_dir(cmd_working_dir);
-    spawn_in_job(command, true)
+    let output = match logger {
+        Some(logger) => Output::Logger(Arc::clone(logger)),
+        None => Output::Log,
+    };
+    spawn_in_job(command, Stdio::null(), output, 0)
 }
 
-/// Spawns a process in a new Job Object, optionally forwarding its output to
-/// the log.
-pub fn spawn_in_job(mut command: Command, capture_output: bool) -> io::Result<ChildProcess> {
+/// Spawns a process in a new Job Object, forwarding its output as asked.
+pub fn spawn_in_job(
+    mut command: Command,
+    stdin: Stdio,
+    output: Output,
+    creation_flags: u32,
+) -> io::Result<ChildProcess> {
     // Create a Job Object
     // The Job Object is used to manage the process and its children
     // and to ensure that all processes are terminated when the Job Object is closed
@@ -267,21 +307,18 @@ pub fn spawn_in_job(mut command: Command, capture_output: bool) -> io::Result<Ch
 
     // When logs are disabled nobody would drain the pipes and the child
     // would block as soon as they are full, so discard the output instead.
-    let output = || {
-        if capture_output {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        }
+    let stdio = || match output {
+        Output::Discard => Stdio::null(),
+        Output::Log | Output::Logger(_) => Stdio::piped(),
     };
 
     // Started suspended and resumed only once in the Job: a process it
     // spawns right away could otherwise escape the Job, and survive the stop
     let mut child = command
-        .creation_flags(CREATE_SUSPENDED)
-        .stdin(Stdio::null())
-        .stdout(output())
-        .stderr(output())
+        .creation_flags(creation_flags | CREATE_SUSPENDED)
+        .stdin(stdin)
+        .stdout(stdio())
+        .stderr(stdio())
         .spawn()?;
 
     if let Err(e) = assign_to_job(&job, &child).and_then(|_| resume_process(child.id())) {
@@ -291,15 +328,15 @@ pub fn spawn_in_job(mut command: Command, capture_output: bool) -> io::Result<Ch
     }
 
     if let Some(mut stdout) = child.stdout.take() {
-        let mut stdout_logger = LogWriter::new(OutputStream::Stdout);
+        let mut writer = output_writer(&output, OutputStream::Stdout);
         thread::spawn(move || {
-            let _ = std::io::copy(&mut stdout, &mut stdout_logger);
+            let _ = std::io::copy(&mut stdout, &mut writer);
         });
     }
     if let Some(mut stderr) = child.stderr.take() {
-        let mut stderr_logger = LogWriter::new(OutputStream::Stderr);
+        let mut writer = output_writer(&output, OutputStream::Stderr);
         thread::spawn(move || {
-            let _ = std::io::copy(&mut stderr, &mut stderr_logger);
+            let _ = std::io::copy(&mut stderr, &mut writer);
         });
     }
 
@@ -307,6 +344,13 @@ pub fn spawn_in_job(mut command: Command, capture_output: bool) -> io::Result<Ch
         child,
         job: Some(job),
     })
+}
+
+fn output_writer(output: &Output, stream: OutputStream) -> Box<dyn io::Write + Send> {
+    match output {
+        Output::Logger(logger) => Box::new(logger.writer()),
+        _ => Box::new(LogWriter::new(stream)),
+    }
 }
 
 fn extract_executable(command: &str) -> Option<String> {
