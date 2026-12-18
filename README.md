@@ -138,6 +138,7 @@ replace the whole list, and an empty value (`--depends-on ""`) clears it.
 | `--max-log-files`, `-m` | Log files to keep (default 30) |
 | `--log-split` | Write stderr to a separate `<name>.err.log` (`wsw logs --stderr`) |
 | `--disable-logs`, `-d` | Do not capture the output of the process |
+| `--logger <cmdline>` | Send the output of the process to an external logger instead (see below) |
 | `--config <file>` | Read the options from a TOML file |
 
 Boolean options can be turned off with `update`, e.g. `--disable-logs=false`.
@@ -184,7 +185,8 @@ shutdown, wsw:
    progressing;
 3. kills whatever is left of the process tree (the whole tree runs in a Job
    Object);
-4. runs the `--post-stop` hook.
+4. runs the `--post-stop` hook;
+5. with `--logger`, closes the input of the logger and waits for it to exit.
 
 The preshutdown timeout of the service is set so that this also completes
 during a machine shutdown.
@@ -206,6 +208,50 @@ That failure triggers the SCM recovery actions configured with
 ```powershell
 wsw.exe install --name myapp --exe C:\MyApp\app.exe --restart never --scm-failure-actions restart:10,restart:60,none
 ```
+
+### 🪵 External logger
+
+By default wsw writes the output of the wrapped process itself (the
+*in-process* logger): the `<name>.log` files, with its own timestamp and the
+`|SVC-LOG|` marker, rotated as set by the `--log-*` options.
+
+When file names, line format, rotation, signing, forwarding... must be
+different, `--logger` hands the output to a program of your choice instead
+(an *ex-process* logger, like `multilog` in daemontools):
+
+```powershell
+wsw.exe install --name myapp --exe C:\MyApp\app.exe --logger '"C:\MyApp\logger.exe" C:\MyApp\logs\app.log'
+```
+
+- The logger is started by wsw, directly (not through `cmd.exe`), with the
+  working directory and the environment of the wrapped process, in a Job
+  Object of its own. It receives stdout and stderr of the wrapped process on
+  its standard input, unchanged (no decoding, no prefix), one whole line at a
+  time.
+- The output of the `--pre-start` and `--post-stop` hooks and of
+  `--stop-cmd` goes to the logger too: everything the service runs is logged
+  in one place. For that the logger is started before the `--pre-start` hook
+  and stopped after the `--post-stop` hook.
+- It runs for the whole life of the service, across the restarts of the
+  wrapped process. If it exits it is restarted (at most once per second)
+  without touching the wrapped process; the lines that cannot be given to it
+  meanwhile are lost and counted in the log of wsw.
+- The output waits in memory (up to 8 MiB) for the logger to read it, so a
+  logger that is slow for a while (a busy disk, an upload to a remote
+  storage...) does not slow the wrapped process down. Nothing is thrown away
+  while the logger runs: if it stops reading and the queue fills up, the
+  wrapped process ends up waiting when it writes its output, as with any
+  pipe.
+- On stop, after the wrapped process exited and the `--post-stop` hook ran,
+  what is still queued is written and its standard input is closed: it has
+  5 seconds to write what is left and exit before being killed.
+- The log files of wsw are still written, with the messages of wsw itself
+  (starts, exit codes, restarts...) and whatever the logger prints. `wsw logs`
+  shows those only.
+- `--logger` cannot be combined with `--disable-logs` or `--log-split`.
+  `wsw update --logger ""` goes back to the in-process logger.
+
+[examples/logger.rs](examples/logger.rs) is a minimal logger to start from.
 
 ### 📝 Configuration file
 

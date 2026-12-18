@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tracing::{error, info, warn};
@@ -5,7 +6,8 @@ use tracing::{error, info, warn};
 use crate::pkg::config::RunConfig;
 use crate::pkg::console;
 use crate::pkg::env;
-use crate::pkg::runner::{ChildProcess, run_command, spawn_shell_command};
+use crate::pkg::logger::{ExternalLogger, LOGGER_STOP_TIMEOUT};
+use crate::pkg::runner::{self, ChildProcess, run_command, spawn_shell_command};
 use crate::pkg::stop_signal::StopSignal;
 
 /// Extra time given to the SCM on top of the stop timeout, to tear down
@@ -65,19 +67,61 @@ pub fn supervise(
         info!("Environment variables: {}", names.join(", "));
     }
 
-    if let Some(pre_start) = &config.pre_start
-        && let Err(exit_code) = run_hook("pre-start", pre_start, config, &env, status, false)
-    {
-        error!("The pre-start hook failed, not starting the service");
-        return Outcome::Exited(exit_code.filter(|code| *code != 0).or(Some(1)));
-    }
+    // The external logger runs for the whole life of the service, across
+    // the restarts of the wrapped process. It is started first: the output
+    // of the hooks goes to it too
+    let logger = match &config.logs.logger {
+        Some(cmdline) => match ExternalLogger::start(cmdline, runner::working_dir(config), &env) {
+            Ok(logger) => Some(logger),
+            Err(e) => {
+                error!("Failed to start the logger '{}': {}", cmdline, e);
+                return Outcome::Exited(Some(1));
+            }
+        },
+        None => None,
+    };
 
-    let outcome = supervise_process(config, &env, stop, status, foreground);
+    let pre_start = match &config.pre_start {
+        Some(cmdline) => run_hook(
+            "pre-start",
+            cmdline,
+            config,
+            &env,
+            logger.as_ref(),
+            status,
+            false,
+        ),
+        None => Ok(()),
+    };
+    let outcome = match pre_start {
+        Ok(()) => {
+            let outcome =
+                supervise_process(config, &env, stop, status, foreground, logger.as_ref());
+            if let Some(cmdline) = &config.post_stop
+                && run_hook(
+                    "post-stop",
+                    cmdline,
+                    config,
+                    &env,
+                    logger.as_ref(),
+                    status,
+                    true,
+                )
+                .is_err()
+            {
+                error!("The post-stop hook failed");
+            }
+            outcome
+        }
+        Err(exit_code) => {
+            error!("The pre-start hook failed, not starting the service");
+            Outcome::Exited(exit_code.filter(|code| *code != 0).or(Some(1)))
+        }
+    };
 
-    if let Some(post_stop) = &config.post_stop
-        && run_hook("post-stop", post_stop, config, &env, status, true).is_err()
-    {
-        error!("The post-stop hook failed");
+    if let Some(logger) = logger {
+        status.stopping(LOGGER_STOP_TIMEOUT + STOP_MARGIN);
+        logger.shutdown();
     }
     outcome
 }
@@ -89,6 +133,7 @@ fn run_hook(
     cmdline: &str,
     config: &RunConfig,
     env: &[(String, String)],
+    logger: Option<&Arc<ExternalLogger>>,
     status: &mut dyn StatusSink,
     stopping: bool,
 ) -> Result<(), Option<i32>> {
@@ -103,7 +148,7 @@ fn run_hook(
     report(status, timeout);
     info!("Running {} hook: {}", kind, cmdline);
 
-    let mut process = match spawn_shell_command(cmdline, config, env) {
+    let mut process = match spawn_shell_command(cmdline, config, env, logger) {
         Ok(process) => process,
         Err(e) => {
             error!("Failed to run the {} hook: {}", kind, e);
@@ -150,6 +195,7 @@ fn supervise_process(
     stop: &StopSignal,
     status: &mut dyn StatusSink,
     foreground: bool,
+    logger: Option<&Arc<ExternalLogger>>,
 ) -> Outcome {
     let mut backoff = config.restart.backoff();
     let mut first_start = true;
@@ -158,7 +204,7 @@ fn supervise_process(
             return Outcome::Stopped;
         }
         let started_at = Instant::now();
-        let process = run_command(config, env);
+        let process = run_command(config, env, logger);
 
         // Only report Running once the child had its chance to start. A start
         // failure is not fatal: the loop keeps retrying.
@@ -194,7 +240,7 @@ fn supervise_process(
                 }
 
                 if stop.is_triggered() {
-                    stop_gracefully(&mut process, config, env, status, foreground);
+                    stop_gracefully(&mut process, config, env, logger, status, foreground);
                 }
                 process.kill_tree();
                 exit_code
@@ -238,6 +284,7 @@ fn stop_gracefully(
     process: &mut ChildProcess,
     config: &RunConfig,
     env: &[(String, String)],
+    logger: Option<&Arc<ExternalLogger>>,
     status: &mut dyn StatusSink,
     foreground: bool,
 ) {
@@ -255,7 +302,7 @@ fn stop_gracefully(
     let mut _ignore_ctrl_c = None;
     if let Some(stop_cmd) = &config.stop_cmd {
         info!("Running stop command: {}", stop_cmd);
-        match spawn_shell_command(stop_cmd, config, env) {
+        match spawn_shell_command(stop_cmd, config, env, logger) {
             Ok(stop_process) => _stop_process = Some(stop_process),
             Err(e) => error!("Failed to run the stop command: {}", e),
         }
