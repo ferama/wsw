@@ -4,6 +4,7 @@ use std::{
     path::PathBuf,
 };
 
+use crate::pkg::config::LogRotation;
 use crate::pkg::logs::{self, SERVICE_LOG_PREFIX};
 use crate::pkg::registry;
 
@@ -28,6 +29,11 @@ pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
         .as_ref()
         .and_then(|config| config.log_name.clone())
         .filter(|log_name| !log_name.is_empty());
+    // The files are recognized by the period of the rotation in their names
+    let rotation = config
+        .as_ref()
+        .and_then(|config| config.log_rotation)
+        .unwrap_or(LogRotation::Daily);
     let configured_dir = config.and_then(|config| config.log_dir);
     let log_dir = logs::log_dir(configured_dir.as_deref());
     let log_name = if stderr {
@@ -46,7 +52,7 @@ pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
                         && path
                             .file_name()
                             .and_then(|f| f.to_str())
-                            .map(|f| log_name.matches(f))
+                            .map(|f| log_name.matches(f, rotation))
                             .unwrap_or(false)
                 })
                 .collect();

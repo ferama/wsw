@@ -227,6 +227,14 @@ With `--log-split` the stderr files get `.err` before the extension
 (`myapp-2026-01-31.err.log`). Services sharing a log directory need different
 names. With `--log-name` the files are rotated in local time.
 
+Something must come before `{date}` (`{date}.log` is rejected): it is what
+tells the files of one service from the others in a shared directory. A file
+belongs to a service when its name has exactly the period of the configured
+`--log-rotation` (`2026-01-31` for `daily`, `2026-01-31-13` for `hourly`, ...),
+so `web` does not take the files of `web-2`. After a change of
+`--log-rotation`, the files written before it are no longer deleted by
+`--max-log-files` nor shown by `wsw logs`.
+
 ### 📝 Configuration file
 
 Every option can be written in a TOML file, with keys named like the flags.

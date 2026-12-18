@@ -582,8 +582,16 @@ fn validate_log_name(name: &str) -> Result<(), String> {
     let plain = name
         .replace("{name}", "")
         .replacen(crate::pkg::rolling::DATE, "", 1);
-    if plain.is_empty() && !name.contains("{name}") {
-        return Err("--log-name needs more than '{date}'".to_string());
+    // Something must identify the files before the period: services share
+    // the log directory, and a name that begins with the period would match
+    // the files of every service named that way
+    let no_head = name
+        .split_once(crate::pkg::rolling::DATE)
+        .is_some_and(|(head, _)| head.trim_end_matches(['.', '-', '_']).is_empty());
+    if no_head {
+        return Err(
+            "--log-name needs a name before '{date}', such as '{name}-{date}.log'".to_string(),
+        );
     }
     if let Some(c) = plain
         .chars()
@@ -1145,6 +1153,14 @@ max-log-files = 8
             .resolve()
             .unwrap();
         assert_eq!(run.logs.name.as_deref(), Some("{name}-{date}.log"));
+        for name in [
+            "wsw-{date}.log",
+            "{name}{date}.log",
+            "log-{date}-{name}.txt",
+        ] {
+            let config = parse_run(&["--exe", "a.exe", "--log-name", name]);
+            assert!(config.resolve().is_ok(), "{name}");
+        }
 
         // An empty value goes back to the default name
         let cleared =
@@ -1159,6 +1175,10 @@ max-log-files = 8
             r"logs\a.log",
             "a{x}.log",
             "{date}",
+            // nothing before the period to tell the files of a service
+            "{date}.log",
+            "_{date}.log",
+            "{date}-{name}.log",
             "a-{date}-{date}.log",
             "a*.log",
         ] {

@@ -99,28 +99,39 @@ impl LogName {
         rest.strip_prefix('.')?.parse().ok()
     }
 
-    /// Whether `name` is one of the log files with this name, whatever the
-    /// period and the size index.
-    pub fn matches(&self, name: &str) -> bool {
+    /// Whether `name` is one of the log files with this name written with
+    /// `rotation`, whatever the size index.
+    ///
+    /// Services share the log directory, and one name can be the beginning
+    /// of another (`web` and `web-2`): what stands between the head and the
+    /// tail must be exactly a period of `rotation` and an optional size
+    /// index, not just something that looks like one. Files written with
+    /// another rotation are not matched.
+    pub fn matches(&self, name: &str, rotation: LogRotation) -> bool {
         let Some(rest) = name
             .strip_prefix(self.head.as_str())
             .and_then(|rest| rest.strip_suffix(self.tail.as_str()))
         else {
             return false;
         };
-        if rest.is_empty() {
-            return true;
-        }
-        let body = match self.sep {
-            Some(sep) => rest.strip_prefix(sep).or_else(|| rest.strip_prefix('.')),
-            None => Some(rest),
+        let rest = match period_format(rotation) {
+            None => rest,
+            Some(_) => {
+                let rest = match self.sep {
+                    Some(sep) => rest.strip_prefix(sep),
+                    None => Some(rest),
+                };
+                match rest.and_then(|rest| strip_period(rest, rotation)) {
+                    Some(rest) => rest,
+                    None => return false,
+                }
+            }
         };
-        body.is_some_and(|body| {
-            !body.is_empty()
-                && body
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '-' || c == '.')
-        })
+        // The size index
+        rest.is_empty()
+            || rest
+                .strip_prefix('.')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     }
 
     /// Compares two file names so that `x.10` sorts after `x.9`.
@@ -128,6 +139,44 @@ impl LogName {
         let strip = |s: &'_ str| s.strip_suffix(self.tail.as_str()).unwrap_or(s).to_string();
         natural_cmp(&strip(a), &strip(b))
     }
+}
+
+/// Format of the period in the file names, `None` without time rotation.
+fn period_format(rotation: LogRotation) -> Option<&'static str> {
+    match rotation {
+        LogRotation::Minutely => Some("%Y-%m-%d-%H-%M"),
+        LogRotation::Hourly => Some("%Y-%m-%d-%H"),
+        LogRotation::Daily => Some("%Y-%m-%d"),
+        LogRotation::Never => None,
+    }
+}
+
+/// Strips the period of `rotation` from the beginning of `s`: a year of
+/// four digits, then groups of two digits, with dashes in between.
+fn strip_period(s: &str, rotation: LogRotation) -> Option<&str> {
+    let groups: &[usize] = match rotation {
+        LogRotation::Minutely => &[4, 2, 2, 2, 2],
+        LogRotation::Hourly => &[4, 2, 2, 2],
+        LogRotation::Daily => &[4, 2, 2],
+        LogRotation::Never => return Some(s),
+    };
+    let bytes = s.as_bytes();
+    let mut pos = 0;
+    for (i, digits) in groups.iter().enumerate() {
+        if i > 0 {
+            if bytes.get(pos) != Some(&b'-') {
+                return None;
+            }
+            pos += 1;
+        }
+        let group = bytes.get(pos..pos + digits)?;
+        if !group.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        pos += digits;
+    }
+    // Only ASCII was consumed: `pos` is a character boundary
+    Some(&s[pos..])
 }
 
 pub struct RollingFile {
@@ -190,11 +239,8 @@ impl RollingFile {
     }
 
     fn current_base(&self) -> String {
-        let format = match self.rotation {
-            LogRotation::Minutely => "%Y-%m-%d-%H-%M",
-            LogRotation::Hourly => "%Y-%m-%d-%H",
-            LogRotation::Daily => "%Y-%m-%d",
-            LogRotation::Never => return self.name.stem(None),
+        let Some(format) = period_format(self.rotation) else {
+            return self.name.stem(None);
         };
         self.name
             .stem(Some(&(self.now)().format(format).to_string()))
@@ -248,7 +294,7 @@ impl RollingFile {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let name = entry.file_name().into_string().ok()?;
-                if !self.name.matches(&name) {
+                if !self.name.matches(&name, self.rotation) {
                     return None;
                 }
                 let modified = entry.metadata().ok()?.modified().ok()?;
@@ -489,11 +535,19 @@ mod tests {
         assert_eq!(name.parse_index("a.log", "a.log.12"), Some(12));
         assert_eq!(name.parse_index("a.log", "a.log.x"), None);
         assert_eq!(name.parse_index("a.log", "a.log2"), None);
-        assert!(name.matches("a.log"));
-        assert!(name.matches("a.log.2026-10-07.1"));
-        assert!(!name.matches("a.logs"));
-        assert!(!name.matches("a.log.err"));
-        assert!(!name.matches("a.log."));
+        use LogRotation::{Daily, Never};
+        assert!(name.matches("a.log", Never));
+        assert!(name.matches("a.log.3", Never));
+        assert!(name.matches("a.log.2026-10-07", Daily));
+        assert!(name.matches("a.log.2026-10-07.1", Daily));
+        // the period is the one of the rotation
+        assert!(!name.matches("a.log", Daily));
+        assert!(!name.matches("a.log.2026-10-07", Never));
+        assert!(!name.matches("a.logs", Never));
+        assert!(!name.matches("a.log.err", Never));
+        assert!(!name.matches("a.log.", Never));
+        assert!(!name.matches("a.log.2026-10-07.", Daily));
+        assert!(!name.matches("a.log.2026-10-07.x", Daily));
         assert_eq!(name.stderr(), LogName::parse("a.err.log"));
     }
 
@@ -524,20 +578,108 @@ mod tests {
             name.parse_index("wsw-2026-10-07", "wsw-2026-10-08.log"),
             None
         );
-        assert!(name.matches("wsw.log"));
-        assert!(name.matches("wsw-2026-10-07.log"));
-        assert!(name.matches("wsw-2026-10-07-13.1.log"));
-        assert!(!name.matches("wsw-2026-10-07.err.log"));
-        assert!(!name.matches("wsw-old.log"));
-        assert!(!name.matches("wsw.logs"));
-        assert!(!name.matches("log"));
+        use LogRotation::{Daily, Hourly, Minutely, Never};
+        assert!(name.matches("wsw.log", Never));
+        assert!(name.matches("wsw.2.log", Never));
+        assert!(name.matches("wsw-2026-10-07.log", Daily));
+        assert!(name.matches("wsw-2026-10-07.12.log", Daily));
+        assert!(name.matches("wsw-2026-10-07-13.1.log", Hourly));
+        assert!(name.matches("wsw-2026-10-07-13-59.log", Minutely));
+        // each rotation has its own period
+        assert!(!name.matches("wsw.log", Daily));
+        assert!(!name.matches("wsw-2026-10-07.log", Never));
+        assert!(!name.matches("wsw-2026-10-07.log", Hourly));
+        assert!(!name.matches("wsw-2026-10-07-13.log", Daily));
+        assert!(!name.matches("wsw-2026-10-07-13.log", Minutely));
+        // and it is a period, not just digits and dashes
+        assert!(!name.matches("wsw-2026-10-7.log", Daily));
+        assert!(!name.matches("wsw-20261007.log", Daily));
+        assert!(!name.matches("wsw-2026-10-07-.log", Daily));
+        assert!(!name.matches("wsw.2026-10-07.log", Daily));
+        assert!(!name.matches("wsw-2026-10-07.err.log", Daily));
+        assert!(!name.matches("wsw-old.log", Daily));
+        assert!(!name.matches("wsw.logs", Never));
+        assert!(!name.matches("log", Never));
         let err = name.stderr();
         assert_eq!(
             err.file_name(&err.stem(Some("2026-10-07")), 0),
             "wsw-2026-10-07.err.log"
         );
-        assert!(err.matches("wsw-2026-10-07.err.log"));
-        assert!(!err.matches("wsw-2026-10-07.log"));
+        assert!(err.matches("wsw-2026-10-07.err.log", Daily));
+        assert!(!err.matches("wsw-2026-10-07.log", Daily));
+    }
+
+    /// Services share the log directory: the files of a service whose name
+    /// begins like another one are not its files.
+    #[test]
+    fn does_not_match_the_files_of_another_service() {
+        use LogRotation::{Daily, Hourly, Never};
+        // `{name}-{date}.log`: web and web-2
+        let web = LogName::parse("web-{date}.log");
+        assert!(web.matches("web-2026-01-31.log", Daily));
+        assert!(!web.matches("web-2-2026-01-31.log", Daily));
+        assert!(!web.matches("web-2-2026-01-31.1.log", Daily));
+        assert!(!web.matches("web-2.log", Never));
+        assert!(LogName::parse("web-2-{date}.log").matches("web-2-2026-01-31.log", Daily));
+        // `{name}_{date}.log`: web and web_2
+        let web = LogName::parse("web_{date}.log");
+        assert!(web.matches("web_2026-01-31.log", Daily));
+        assert!(!web.matches("web_2_2026-01-31.log", Daily));
+        // `{name}{date}.log`, no separator: app and app1
+        let app = LogName::parse("app{date}.log");
+        assert!(app.matches("app2026-01-31.log", Daily));
+        assert!(app.matches("app2026-01-31.1.log", Daily));
+        assert!(!app.matches("app12026-01-31.log", Daily));
+        assert!(!app.matches("app1.log", Never));
+        assert!(LogName::parse("app1{date}.log").matches("app12026-01-31.log", Daily));
+        // the name after the period: app and 01-app
+        let app = LogName::parse("log-{date}-app.log");
+        assert!(app.matches("log-2026-01-31-app.log", Daily));
+        assert!(!app.matches("log-2026-01-31-01-app.log", Daily));
+        assert!(!app.matches("log-2026-01-31-13-01-app.log", Hourly));
+        // the default name: web and web.log
+        let web = LogName::parse("web.log");
+        assert!(web.matches("web.log.2026-01-31", Daily));
+        assert!(!web.matches("web.log.log.2026-01-31", Daily));
+        assert!(!web.matches("web.log.2.2026-01-31", Daily));
+    }
+
+    #[test]
+    fn keeps_the_files_of_another_service() {
+        let dir = TempDir::new("shared");
+        for file in [
+            "web-2-2026-10-05.log",
+            "web-2-2026-10-06.log",
+            "web-2-2026-10-07.log",
+            "2026-10-07.log",
+        ] {
+            fs::write(dir.0.join(file), "other\n").unwrap();
+        }
+        let time = Arc::new(Mutex::new(at(7, 10)));
+        let mut log = RollingFile::with_clock(
+            &dir.0,
+            &LogName::parse("web-{date}.log"),
+            LogRotation::Daily,
+            None,
+            1,
+            clock(time.clone()),
+        )
+        .unwrap();
+        log.write_all(b"day one\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        *time.lock().unwrap() = at(8, 0);
+        log.write_all(b"day two\n").unwrap();
+        // web keeps one file of its own and leaves the others alone
+        assert_eq!(
+            dir.files(),
+            vec![
+                "2026-10-07.log",
+                "web-2-2026-10-05.log",
+                "web-2-2026-10-06.log",
+                "web-2-2026-10-07.log",
+                "web-2026-10-08.log",
+            ]
+        );
     }
 
     #[test]
