@@ -187,7 +187,8 @@ shutdown, wsw:
 3. kills whatever is left of the process tree (the whole tree runs in a Job
    Object);
 4. runs the `--post-stop` hook;
-5. with `--logger`, closes the input of the logger and waits for it to exit.
+5. with `--logger`, gives the logger what is still queued, closes its input
+   and waits for it to exit.
 
 The preshutdown timeout of the service is set so that this also completes
 during a machine shutdown.
@@ -255,24 +256,37 @@ wsw.exe install --name myapp --exe C:\MyApp\app.exe --logger '"C:\MyApp\logger.e
   working directory and the environment of the wrapped process, in a Job
   Object of its own. It receives stdout and stderr of the wrapped process on
   its standard input, unchanged (no decoding, no prefix), one whole line at a
-  time.
+  time. Lines are found as the in-process logger does: UTF-16LE output is
+  split on whole characters, and a line over 64 KiB is cut between two
+  characters. Both streams should use the same encoding, since they share
+  one pipe.
 - The output of the `--pre-start` and `--post-stop` hooks and of
   `--stop-cmd` goes to the logger too: everything the service runs is logged
   in one place. For that the logger is started before the `--pre-start` hook
   and stopped after the `--post-stop` hook.
 - It runs for the whole life of the service, across the restarts of the
-  wrapped process. If it exits it is restarted (at most once per second)
-  without touching the wrapped process; the lines that cannot be given to it
-  meanwhile are lost and counted in the log of wsw.
+  wrapped process. If it exits, even while the service prints nothing, it is
+  restarted (at most once per second) without touching the wrapped process.
+- A logger that cannot be started does not prevent the service from
+  starting: it is tried again every second (its program may be on a drive
+  that is not there yet when the machine boots). The error is in the log of
+  wsw, and `wsw status` shows `Logger PID: Not running`.
 - The output waits in memory (up to 8 MiB) for the logger to read it, so a
   logger that is slow for a while (a busy disk, an upload to a remote
   storage...) does not slow the wrapped process down. Nothing is thrown away
   while the logger runs: if it stops reading and the queue fills up, the
   wrapped process ends up waiting when it writes its output, as with any
   pipe.
+- While the logger is not running (being restarted, or impossible to
+  start), the output is kept in the same queue and given to the logger when
+  it is back. The wrapped process never waits for a logger that is not
+  there: once the queue is full the oldest lines are dropped, and their
+  number is written to the log of wsw.
 - On stop, after the wrapped process exited and the `--post-stop` hook ran,
-  what is still queued is written and its standard input is closed: it has
-  5 seconds to write what is left and exit before being killed.
+  the logger has up to 10 seconds to take what is still queued. Its standard
+  input is then closed, and from that moment it has 5 seconds to write what
+  is left and exit before being killed. A stop takes that long only with a
+  logger that is slow: normally both steps are immediate.
 - The log files of wsw are still written, with the messages of wsw itself
   (starts, exit codes, restarts...) and whatever the logger prints. `wsw logs`
   shows those only.

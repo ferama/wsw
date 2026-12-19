@@ -32,6 +32,19 @@ pub fn handle(name: &str, verbose: bool) {
                 }
             }
 
+            // The external logger (--logger) is restarted by wsw when it
+            // exits or cannot be started: show whether it runs right now
+            if let Some(pid) = status.process_id
+                && let Some(logger) = configured_logger(name)
+            {
+                let state = match logger_pid(pid, &logger) {
+                    Ok(Some(logger_pid)) => logger_pid.to_string(),
+                    Ok(None) => "Not running".to_string(),
+                    Err(e) => format!("unknown: {}", e),
+                };
+                table.add_row(row!["Logger PID", state]);
+            }
+
             if let Ok(commandline) = get_service_command_line(name) {
                 table.add_row(row!["FullCmd", commandline.to_string()]);
             }
@@ -65,6 +78,24 @@ pub fn handle(name: &str, verbose: bool) {
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// The external logger of the service, if one is configured.
+fn configured_logger(name: &str) -> Option<String> {
+    crate::pkg::registry::read_config(name)
+        .ok()
+        .flatten()
+        .and_then(|config| config.logger)
+        .filter(|logger| !logger.trim().is_empty())
+}
+
+/// PID of the external logger started by the service process `service_pid`.
+fn logger_pid(service_pid: u32, logger: &str) -> std::io::Result<Option<u32>> {
+    let argv = crate::pkg::cmdline::split(logger);
+    match argv.first() {
+        Some(exe) => crate::pkg::runner::child_process(service_pid, exe),
+        None => Ok(None),
     }
 }
 

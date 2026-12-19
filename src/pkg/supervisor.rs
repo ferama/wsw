@@ -6,7 +6,7 @@ use tracing::{error, info, warn};
 use crate::pkg::config::RunConfig;
 use crate::pkg::console;
 use crate::pkg::env;
-use crate::pkg::logger::{ExternalLogger, LOGGER_STOP_TIMEOUT};
+use crate::pkg::logger::{ExternalLogger, LOGGER_DRAIN_TIMEOUT, LOGGER_STOP_TIMEOUT};
 use crate::pkg::runner::{self, ChildProcess, run_command, spawn_shell_command};
 use crate::pkg::stop_signal::StopSignal;
 
@@ -70,16 +70,11 @@ pub fn supervise(
     // The external logger runs for the whole life of the service, across
     // the restarts of the wrapped process. It is started first: the output
     // of the hooks goes to it too
-    let logger = match &config.logs.logger {
-        Some(cmdline) => match ExternalLogger::start(cmdline, runner::working_dir(config), &env) {
-            Ok(logger) => Some(logger),
-            Err(e) => {
-                error!("Failed to start the logger '{}': {}", cmdline, e);
-                return Outcome::Exited(Some(1));
-            }
-        },
-        None => None,
-    };
+    let logger = config
+        .logs
+        .logger
+        .as_ref()
+        .map(|cmdline| ExternalLogger::start(cmdline, runner::working_dir(config), &env));
 
     let pre_start = match &config.pre_start {
         Some(cmdline) => run_hook(
@@ -120,7 +115,7 @@ pub fn supervise(
     };
 
     if let Some(logger) = logger {
-        status.stopping(LOGGER_STOP_TIMEOUT + STOP_MARGIN);
+        status.stopping(LOGGER_DRAIN_TIMEOUT + LOGGER_STOP_TIMEOUT + STOP_MARGIN);
         logger.shutdown();
     }
     outcome

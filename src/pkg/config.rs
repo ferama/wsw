@@ -76,6 +76,9 @@ const DEFAULT_HOOK_TIMEOUT: u64 = 30;
 const DEFAULT_SCM_FAILURE_RESET: u64 = 24 * 60 * 60;
 /// Seconds added to the stop timeout for the preshutdown timeout
 const PRESHUTDOWN_MARGIN: u64 = 15;
+/// Seconds given to the external logger to take what is still queued when
+/// the service stops
+pub const LOGGER_DRAIN_TIMEOUT: u64 = 10;
 /// Seconds given to the external logger to exit once its input is closed
 pub const LOGGER_STOP_TIMEOUT: u64 = 5;
 
@@ -546,7 +549,7 @@ impl ServiceConfig {
             stop_timeout += self.hook_timeout.unwrap_or(DEFAULT_HOOK_TIMEOUT);
         }
         if non_blank(&self.logger).is_some() {
-            stop_timeout += LOGGER_STOP_TIMEOUT;
+            stop_timeout += LOGGER_DRAIN_TIMEOUT + LOGGER_STOP_TIMEOUT;
         }
         let preshutdown_timeout = Duration::from_secs(stop_timeout + PRESHUTDOWN_MARGIN);
 
@@ -1239,7 +1242,8 @@ max-log-files = 8
         let plain = parse_run(&["--exe", "a.exe"]).scm().unwrap();
         assert_eq!(
             config.scm().unwrap().preshutdown_timeout,
-            plain.preshutdown_timeout + Duration::from_secs(LOGGER_STOP_TIMEOUT)
+            plain.preshutdown_timeout
+                + Duration::from_secs(LOGGER_DRAIN_TIMEOUT + LOGGER_STOP_TIMEOUT)
         );
 
         // An empty value goes back to the in-process logger
