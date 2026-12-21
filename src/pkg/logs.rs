@@ -15,7 +15,7 @@ use tracing_subscriber::{Registry, layer::SubscriberExt};
 
 use crate::pkg::config::LogConfig;
 use crate::pkg::log_writer::LocalTimer;
-use crate::pkg::rolling::RollingFile;
+use crate::pkg::rolling::{LogName, RollingFile};
 
 pub const SERVICE_LOG_PREFIX: &str = "|SVC-LOG| ";
 
@@ -61,14 +61,19 @@ pub fn log_dir(custom: Option<&str>) -> PathBuf {
     }
 }
 
-pub fn get_log_filename_prefix(name: &str) -> String {
-    format!("{}.log", name)
+/// Default name of the log files, `{name}` being the service name.
+pub const DEFAULT_LOG_NAME: &str = "{name}.log";
+
+/// Name of the log files of a service: the configured one (--log-name) or
+/// the default.
+pub fn log_name(name: &str, custom: Option<&str>) -> LogName {
+    LogName::parse(&custom.unwrap_or(DEFAULT_LOG_NAME).replace("{name}", name))
 }
 
-/// Prefix of the files holding the stderr of the wrapped process when the
+/// Name of the files holding the stderr of the wrapped process when the
 /// output is split (--log-split).
-pub fn get_err_log_filename_prefix(name: &str) -> String {
-    format!("{}.err.log", name)
+pub fn err_log_name(name: &str, custom: Option<&str>) -> LogName {
+    log_name(name, custom).stderr()
 }
 
 /// Keeps the background log writers alive: logs are flushed on drop.
@@ -98,14 +103,15 @@ pub fn write_stderr_line(line: &str) -> bool {
 
 fn file_writer(
     dir: &Path,
-    prefix: &str,
+    name: &LogName,
     config: &LogConfig,
 ) -> std::io::Result<(NonBlocking, WorkerGuard)> {
-    // tracing-appender cannot rotate by size: use our own writer when needed
-    if config.max_size.is_some() || config.split {
+    // tracing-appender cannot rotate by size and only appends the period
+    // to the file name: use our own writer when needed
+    if config.max_size.is_some() || config.split || config.name.is_some() {
         let file = RollingFile::new(
             dir,
-            prefix,
+            name,
             config.rotation,
             config.max_size,
             config.max_files,
@@ -113,7 +119,7 @@ fn file_writer(
         return Ok(tracing_appender::non_blocking(file));
     }
     let file = rolling::Builder::new()
-        .filename_prefix(prefix)
+        .filename_prefix(name.head())
         .rotation(config.rotation.into())
         .max_log_files(config.max_files)
         .build(dir)
@@ -127,7 +133,7 @@ pub fn setup_logging(name: &str, config: &LogConfig) -> LogGuards {
     let log_path = log_dir(config.dir.as_deref());
     let mut guards = Vec::new();
 
-    let file_layer = match file_writer(&log_path, &get_log_filename_prefix(name), config) {
+    let file_layer = match file_writer(&log_path, &log_name(name, config.name.as_deref()), config) {
         Ok((non_blocking_file, guard)) => {
             guards.push(guard);
             let file_layer = fmt::layer()
@@ -144,7 +150,11 @@ pub fn setup_logging(name: &str, config: &LogConfig) -> LogGuards {
     };
 
     if config.split {
-        match file_writer(&log_path, &get_err_log_filename_prefix(name), config) {
+        match file_writer(
+            &log_path,
+            &err_log_name(name, config.name.as_deref()),
+            config,
+        ) {
             Ok((writer, guard)) => {
                 guards.push(guard);
                 let _ = STDERR_LOG.set(writer);
