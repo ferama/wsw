@@ -92,23 +92,9 @@ fn assign_to_job(job: &Job, child: &Child) -> io::Result<()> {
     Ok(())
 }
 
-/// PID of the process started by `parent` from the program `exe` (a path or
-/// a file name, with or without `.exe`), if it runs. `wsw status` finds the
-/// external logger of a service this way: the service does not publish it.
-pub fn child_process(parent: u32, exe: &str) -> io::Result<Option<u32>> {
-    let file_name = |path: &str| {
-        let name = path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or(path)
-            .to_lowercase();
-        match name.strip_suffix(".exe") {
-            Some(stem) => stem.to_string(),
-            None => name,
-        }
-    };
-    let wanted = file_name(exe);
-
+/// The processes started by `parent` that still run: their PID and the
+/// file name of their program.
+pub fn child_processes(parent: u32) -> io::Result<Vec<(u32, String)>> {
     // Safety: plain FFI call, the handle is checked and closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -120,6 +106,7 @@ pub fn child_process(parent: u32, exe: &str) -> io::Result<Option<u32>> {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
+    let mut children = Vec::new();
     // Safety: `entry` is a properly sized PROCESSENTRY32W.
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) } != 0;
     while more {
@@ -129,14 +116,15 @@ pub fn child_process(parent: u32, exe: &str) -> io::Result<Option<u32>> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.szExeFile.len());
-            if file_name(&String::from_utf16_lossy(&entry.szExeFile[..len])) == wanted {
-                return Ok(Some(entry.th32ProcessID));
-            }
+            children.push((
+                entry.th32ProcessID,
+                String::from_utf16_lossy(&entry.szExeFile[..len]),
+            ));
         }
         // Safety: as above.
         more = unsafe { Process32NextW(snapshot.0, &mut entry) } != 0;
     }
-    Ok(None)
+    Ok(children)
 }
 
 /// Resumes the threads of a process created with CREATE_SUSPENDED.

@@ -8,6 +8,7 @@ use crate::pkg::console;
 use crate::pkg::env;
 use crate::pkg::logger::{ExternalLogger, LOGGER_DRAIN_TIMEOUT, LOGGER_STOP_TIMEOUT};
 use crate::pkg::runner::{self, ChildProcess, run_command, spawn_shell_command};
+use crate::pkg::runtime::Published;
 use crate::pkg::stop_signal::StopSignal;
 
 /// Extra time given to the SCM on top of the stop timeout, to tear down
@@ -70,11 +71,17 @@ pub fn supervise(
     // The external logger runs for the whole life of the service, across
     // the restarts of the wrapped process. It is started first: the output
     // of the hooks goes to it too
-    let logger = config
-        .logs
-        .logger
-        .as_ref()
-        .map(|cmdline| ExternalLogger::start(cmdline, runner::working_dir(config), &env));
+    let logger = config.logs.logger.as_ref().map(|cmdline| {
+        // `wsw status` shows the PID of the logger of a service: it is
+        // published in memory, for as long as this process lives
+        let published = match foreground {
+            true => None,
+            false => Published::create(&config.name)
+                .inspect_err(|e| warn!("Cannot publish the state of the service: {}", e))
+                .ok(),
+        };
+        ExternalLogger::start(cmdline, runner::working_dir(config), &env, published)
+    });
 
     let pre_start = match &config.pre_start {
         Some(cmdline) => run_hook(

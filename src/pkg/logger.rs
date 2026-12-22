@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 use crate::pkg::cmdline;
 use crate::pkg::log_writer::RawLineBuffer;
 use crate::pkg::runner::{ChildProcess, Output, spawn_in_job};
+use crate::pkg::runtime::Published;
 
 /// Time given to the logger to take what is still queued when the service
 /// stops, before its standard input is closed.
@@ -267,6 +268,8 @@ struct Shared {
     process: Mutex<Process>,
     /// Lines that could not be given to the logger
     dropped: AtomicU64,
+    /// Where the PID of the logger is published for `wsw status`
+    published: Option<Published>,
 }
 
 pub struct ExternalLogger {
@@ -305,6 +308,7 @@ impl Shared {
             .take()
             .ok_or_else(|| io::Error::other("the logger has no standard input"))?;
         info!("Logger started with PID {}: {}", child.id(), self.cmdline);
+        self.publish(Some(child.id()));
         process.child = Some(child);
         Ok(stdin)
     }
@@ -321,7 +325,14 @@ impl Shared {
             Err(e) => error!("Failed to check the logger status: {}", e),
         }
         process.child = None;
+        self.publish(None);
         false
+    }
+
+    fn publish(&self, pid: Option<u32>) {
+        if let Some(published) = &self.published {
+            published.set_logger_pid(pid);
+        }
     }
 
     fn stopped(&self) -> bool {
@@ -414,10 +425,14 @@ impl ExternalLogger {
     /// starting: it is tried again every [`RESTART_DELAY`], like a logger
     /// that exited, and the output waits in the queue meanwhile (its exe may
     /// be on a drive that is not there yet when the machine boots).
+    ///
+    /// `published` is where the PID of the logger is kept up to date for
+    /// `wsw status`.
     pub fn start(
         cmdline: &str,
         working_dir: std::path::PathBuf,
         env: &[(String, String)],
+        published: Option<Published>,
     ) -> Arc<Self> {
         let shared = Arc::new(Shared {
             cmdline: cmdline.to_string(),
@@ -426,6 +441,7 @@ impl ExternalLogger {
             queue: Queue::new(QUEUE_BYTES),
             process: Mutex::new(Process::default()),
             dropped: AtomicU64::new(0),
+            published,
         });
         let stdin = match shared.spawn() {
             Ok(stdin) => Some(stdin),
@@ -558,6 +574,7 @@ impl ExternalLogger {
             process.child.take()
         };
         drop(child);
+        shared.publish(None);
         if let Some(thread) = forwarder {
             let _ = thread.join();
         }
