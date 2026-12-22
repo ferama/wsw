@@ -5,6 +5,8 @@ pub mod config;
 pub mod console;
 pub mod env;
 pub mod log_writer;
+#[cfg(windows)]
+pub mod logger;
 pub mod logs;
 #[cfg(windows)]
 pub mod registry;
@@ -12,6 +14,8 @@ pub mod restart;
 pub mod rolling;
 #[cfg(windows)]
 pub mod runner;
+#[cfg(windows)]
+pub mod runtime;
 #[cfg(windows)]
 pub mod scm;
 #[cfg(windows)]

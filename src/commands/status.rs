@@ -32,6 +32,14 @@ pub fn handle(name: &str, verbose: bool) {
                 }
             }
 
+            // The external logger (--logger) is restarted by wsw when it
+            // exits or cannot be started: show whether it runs right now
+            if let Some(pid) = status.process_id
+                && let Some(logger) = configured_logger(name)
+            {
+                table.add_row(row!["Logger PID", logger_state(name, pid, &logger)]);
+            }
+
             if let Ok(commandline) = get_service_command_line(name) {
                 table.add_row(row!["FullCmd", commandline.to_string()]);
             }
@@ -65,6 +73,62 @@ pub fn handle(name: &str, verbose: bool) {
     }
     if failed {
         std::process::exit(1);
+    }
+}
+
+/// The external logger of the service, if one is configured.
+fn configured_logger(name: &str) -> Option<String> {
+    crate::pkg::registry::read_config(name)
+        .ok()
+        .flatten()
+        .and_then(|config| config.logger)
+        .filter(|logger| !logger.trim().is_empty())
+}
+
+/// What to show as the PID of the external logger of the service process
+/// `service_pid`.
+///
+/// The service publishes it ([`crate::pkg::runtime`]). The name of its
+/// program is not enough to find it among the processes of the service: the
+/// wrapped process may run the same one (`python.exe`, `node.exe`...). Only
+/// when nothing is published is the name used, and only if it leaves no
+/// doubt.
+fn logger_state(name: &str, service_pid: u32, logger: &str) -> String {
+    let children = match crate::pkg::runner::child_processes(service_pid) {
+        Ok(children) => children,
+        Err(e) => return format!("unknown: {}", e),
+    };
+    match crate::pkg::runtime::logger_pid(name) {
+        // A process of the service: not a PID reused after the logger died
+        Ok(Some(pid)) if children.iter().any(|(child, _)| *child == pid) => pid.to_string(),
+        Ok(_) => "Not running".to_string(),
+        Err(_) => {
+            let argv = crate::pkg::cmdline::split(logger);
+            let wanted = argv.first().map(|exe| program_name(exe));
+            let found: Vec<u32> = children
+                .iter()
+                .filter(|(_, exe)| Some(program_name(exe)) == wanted)
+                .map(|(pid, _)| *pid)
+                .collect();
+            match found[..] {
+                [] => "Not running".to_string(),
+                [pid] => pid.to_string(),
+                _ => format!("unknown ({} processes run the same program)", found.len()),
+            }
+        }
+    }
+}
+
+/// File name of a program without its directory, its `.exe` and its case.
+fn program_name(path: &str) -> String {
+    let name = path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    match name.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => name,
     }
 }
 
@@ -177,8 +241,16 @@ fn add_configuration(table: &mut Table, name: &str) {
     }
 
     let logs = &run.logs;
+    if let Some(logger) = &logs.logger {
+        table.add_row(row!["Logger", logger]);
+    }
     let mut logs_text = if logs.disabled {
         "output not captured".to_string()
+    } else if logs.logger.is_some() {
+        format!(
+            "wsw messages only, rotation {}, keep {} files",
+            logs.rotation, logs.max_files
+        )
     } else {
         format!("rotation {}, keep {} files", logs.rotation, logs.max_files)
     };
@@ -196,4 +268,16 @@ fn add_configuration(table: &mut Table, name: &str) {
         "Log Dir",
         log_dir(logs.dir.as_deref()).display().to_string()
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_names_are_compared_without_directory_and_extension() {
+        assert_eq!(program_name(r"C:\Tools\Logger.EXE"), "logger");
+        assert_eq!(program_name("logger"), "logger");
+        assert_eq!(program_name("bin/python.exe"), "python");
+    }
 }

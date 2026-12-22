@@ -34,6 +34,20 @@ pub fn handle(name: &str, follow: bool, full: bool, stderr: bool) {
         .as_ref()
         .and_then(|config| config.log_rotation)
         .unwrap_or(LogRotation::Daily);
+    // With an external logger the files of wsw only hold its own messages
+    let external_logger = config
+        .as_ref()
+        .and_then(|config| config.logger.as_deref())
+        .is_some_and(|logger| !logger.trim().is_empty());
+    let full = if external_logger && !full && !stderr {
+        eprintln!(
+            "The output of the wrapped process goes to the external logger (--logger): \
+             showing the messages of wsw only"
+        );
+        true
+    } else {
+        full
+    };
     let configured_dir = config.and_then(|config| config.log_dir);
     let log_dir = logs::log_dir(configured_dir.as_deref());
     let log_name = if stderr {
